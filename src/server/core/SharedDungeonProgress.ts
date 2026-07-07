@@ -1,5 +1,7 @@
 import { GlobalState, SharedDungeonProgressState } from './GlobalState';
+import { DungeonSpawnLoader, DungeonSpawnConfig } from '../data/DungeonSpawnLoader';
 import { getActiveDungeonRunStats } from './DungeonRunStats';
+import { EntityTeam } from './Entity';
 import { LevelConfig } from './LevelConfig';
 import { getClientLevelScope, getScopeLevelName } from './LevelScope';
 import { getClientCharacterKey, getPartyLeaderCharacterKeyForClient } from './PartySync';
@@ -15,6 +17,13 @@ const SHARED_DUNGEON_PROGRESS_EXCLUDED_LEVELS = new Set<string>([
     'TutorialBoat',
     'TutorialDungeon',
     'TutorialDungeonHard'
+]);
+const SERVER_AUTHORITY_HOSTILE_PROGRESS_LEVELS = new Set<string>([
+    'AC_Mission1',
+    'Castle',
+    'CastleHard',
+    'JC_Mini2',
+    'JC_Mini2Hard'
 ]);
 const EAST_WING_LEVELS = new Set<string>([
     'JC_Mini2',
@@ -35,11 +44,64 @@ function clampProgress(value: unknown): number {
     return Math.max(0, Math.min(100, Math.round(progress)));
 }
 
+function getRequiredForClearProgressConfig(levelName: string | null | undefined): DungeonSpawnConfig | null {
+    return DungeonSpawnLoader.getSpawnConfigForLevel(LevelConfig.normalizeLevelName(levelName));
+}
+
+function usesRequiredForClearProgress(levelScope: string | null | undefined, levelName: string | null | undefined): boolean {
+    if (getRequiredForClearProgressConfig(levelName)) {
+        return true;
+    }
+
+    const levelMap = GlobalState.levelEntities.get(String(levelScope ?? '').trim());
+    for (const entity of levelMap?.values() ?? []) {
+        if (entity?.requiredForClear === true) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function logRequiredForClearProgress(
+    levelScope: string,
+    levelName: string | null | undefined,
+    totals: { total: number; defeated: number },
+    progress: number
+): void {
+    const config = getRequiredForClearProgressConfig(levelName);
+    if (!config) {
+        return;
+    }
+
+    console.log(
+        `[DungeonProgress] level=${config.levelId || config.levelName} levelName=${config.levelName} dungeon="${config.dungeonName}" scope=${levelScope} totalRequired=${totals.total} deadRequired=${totals.defeated} percent=${progress}`
+    );
+}
+
+function hasDefeatedEastWingBoss(levelScope: string): boolean {
+    const levelMap = GlobalState.levelEntities.get(levelScope);
+    for (const entity of levelMap?.values() ?? []) {
+        if (
+            entity?.requiredForClear === true &&
+            (entity?.boss === true || entity?.roomBoss === true || entity?.isRoomBoss === true) &&
+            isEntityDefeated(entity)
+        ) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 export function usesSharedDungeonProgress(levelName: string | null | undefined): boolean {
     const normalizedLevel = LevelConfig.normalizeLevelName(levelName);
     return Boolean(normalizedLevel) &&
         !SHARED_DUNGEON_PROGRESS_EXCLUDED_LEVELS.has(normalizedLevel) &&
-        isWolfsEndDungeonLevel(normalizedLevel);
+        (
+            isWolfsEndDungeonLevel(normalizedLevel) ||
+            Boolean(getRequiredForClearProgressConfig(normalizedLevel))
+        );
 }
 
 export function getSharedDungeonInitialProgress(levelName: string | null | undefined): number {
@@ -137,13 +199,35 @@ function refreshSharedDungeonLiveStats(
     }
 }
 
-function isSharedDungeonTrackedHostile(entity: any): boolean {
-    // Server-authority dungeon hostiles (e.g. the East/West Wing seeds) carry
-    // clientSpawned=false but must still count toward shared progress —
-    // otherwise the broadcast percentage only reflects the extra client-spawn
-    // mirrors, and progress can hit 100% while seeded bosses are still alive.
-    return (Boolean(entity?.clientSpawned) || Boolean(entity?.serverAuthorityHostile)) &&
-        isDungeonStatsHostile(entity);
+function usesServerAuthorityHostileProgress(levelNameOrScope: string | null | undefined): boolean {
+    const levelName = getScopeLevelName(String(levelNameOrScope ?? ''));
+    const normalizedLevel = LevelConfig.normalizeLevelName(levelName);
+    return typeof normalizedLevel === 'string' &&
+        normalizedLevel.length > 0 &&
+        SERVER_AUTHORITY_HOSTILE_PROGRESS_LEVELS.has(normalizedLevel);
+}
+
+function isSharedDungeonTrackedHostile(levelNameOrScope: string | null | undefined, entity: any): boolean {
+    if (!isDungeonStatsHostile(entity)) {
+        return false;
+    }
+
+    if (entity?.requiredForClear === true) {
+        return true;
+    }
+
+    if (usesServerAuthorityHostileProgress(levelNameOrScope)) {
+        return (
+            Boolean(entity?.serverAuthorityHostile) ||
+            (
+                !Boolean(entity?.clientSpawned) &&
+                !Boolean(entity?.isPlayer) &&
+                Number(entity?.team ?? EntityTeam.UNKNOWN) === EntityTeam.ENEMY
+            )
+        );
+    }
+
+    return Boolean(entity?.clientSpawned) || Boolean(entity?.serverAuthorityHostile);
 }
 
 function isEntityDefeated(entity: any): boolean {
@@ -224,7 +308,7 @@ export function hasSharedDungeonProgressHostiles(levelScope: string | null | und
 }
 
 export function noteSharedDungeonHostileState(levelScope: string | null | undefined, entityId: number, entity: any): void {
-    if (!entityId || !isSharedDungeonTrackedHostile(entity)) {
+    if (!entityId || !isSharedDungeonTrackedHostile(levelScope, entity)) {
         return;
     }
 
@@ -242,7 +326,7 @@ export function noteSharedDungeonHostileState(levelScope: string | null | undefi
 }
 
 export function noteSharedDungeonHostileDestroyed(levelScope: string | null | undefined, entityId: number, entity: any): void {
-    if (!entityId || !isSharedDungeonTrackedHostile(entity)) {
+    if (!entityId || !isSharedDungeonTrackedHostile(levelScope, entity)) {
         return;
     }
 
@@ -259,23 +343,32 @@ export function noteSharedDungeonHostileDestroyed(levelScope: string | null | un
 
 export function getSharedDungeonProgressTotals(
     levelScope: string | null | undefined
-): { total: number; defeated: number } {
+): { total: number; defeated: number; ignoredClientOnly: number } {
     const scopeKey = String(levelScope ?? '').trim();
     if (!scopeKey) {
-        return { total: 0, defeated: 0 };
+        return { total: 0, defeated: 0, ignoredClientOnly: 0 };
     }
 
     const state = getOrCreateSharedDungeonProgressState(scopeKey);
     if (!state) {
-        return { total: 0, defeated: 0 };
+        return { total: 0, defeated: 0, ignoredClientOnly: 0 };
     }
 
     const tracked = state.trackedHostileIds ?? new Set<number>();
     const defeated = state.defeatedHostileIds ?? new Set<number>();
     const levelMap = GlobalState.levelEntities.get(scopeKey);
+    let ignoredClientOnly = 0;
 
     for (const [entityId, entity] of levelMap?.entries() ?? []) {
-        if (!isSharedDungeonTrackedHostile(entity)) {
+        if (
+            usesServerAuthorityHostileProgress(scopeKey) &&
+            Boolean(entity?.clientSpawned) &&
+            !Boolean(entity?.isPlayer) &&
+            Number(entity?.team ?? EntityTeam.UNKNOWN) === EntityTeam.ENEMY
+        ) {
+            ignoredClientOnly++;
+        }
+        if (!isSharedDungeonTrackedHostile(scopeKey, entity)) {
             continue;
         }
 
@@ -296,7 +389,8 @@ export function getSharedDungeonProgressTotals(
 
     return {
         total: tracked.size,
-        defeated: defeatedCount
+        defeated: defeatedCount,
+        ignoredClientOnly
     };
 }
 
@@ -326,6 +420,19 @@ export function recomputeSharedDungeonProgress(levelScope: string | null | undef
         refreshSharedDungeonLiveStats(state, scopeKey);
         return state;
     }
+
+    if (usesRequiredForClearProgress(scopeKey, levelName)) {
+        const computedProgress = totals.total > 0
+            ? clampProgress(Math.floor((totals.defeated / totals.total) * 100))
+            : 0;
+        state.progress = EAST_WING_LEVELS.has(levelName) && (Boolean(state.bossDeathCommitted) || hasDefeatedEastWingBoss(scopeKey))
+            ? Math.max(25, computedProgress)
+            : computedProgress;
+        logRequiredForClearProgress(scopeKey, levelName, totals, state.progress);
+        refreshSharedDungeonLiveStats(state, scopeKey);
+        return state;
+    }
+
     if (usesSharedDungeonProgress(levelName)) {
         const initialProgress = getSharedDungeonInitialProgress(levelName);
         const computedProgress = totals.total > 0
@@ -334,6 +441,11 @@ export function recomputeSharedDungeonProgress(levelScope: string | null | undef
         state.progress = EAST_WING_LEVELS.has(levelName) && Boolean(state.bossDeathCommitted)
             ? Math.max(25, computedProgress)
             : computedProgress;
+        if (usesServerAuthorityHostileProgress(levelScope)) {
+            console.log(
+                `[MultiplayerSync][progress_server_registry] total=${totals.total} dead=${totals.defeated} ignoredClientOnly=${totals.ignoredClientOnly ?? 0} percent=${state.progress}`
+            );
+        }
         refreshSharedDungeonLiveStats(state, scopeKey);
         return state;
     }

@@ -129,7 +129,14 @@ export class CombatHandler {
         'JC_Mini2',
         'JC_Mini2Hard'
     ]);
-
+    private static readonly pendingServerAuthorityDeathResweeps = new Set<string>();
+    // Flash keeps a hostile corpse for TIME_MONSTER_LAYS_DEAD_BEFORE_VANISHING (10s)
+    // and fades it over MONSTER_FADE_TIME (0.5s); an immediate 0x0D would cut the
+    // death animation short, so the destroy is deferred past that window.
+    private static readonly HOSTILE_CORPSE_DESTROY_DELAY_MS = 12_000;
+    private static readonly pendingHostileCorpseDestroys = new Set<string>();
+    private static readonly POST_DEATH_SOURCE_CORRECTION_THROTTLE_MS = 1_000;
+    private static readonly recentPostDeathSourceCorrections = new Map<string, number>();
     private static clampRelayPowerHitDamage(damage: number): number {
         return Math.max(0, Math.min(CombatHandler.MAX_RELAY_POWER_HIT_DAMAGE, Math.round(Number(damage) || 0)));
     }
@@ -666,17 +673,50 @@ export class CombatHandler {
         });
     }
 
+    private static getClientWorldEnteredAt(client: Client): number {
+        return Math.max(0, Math.round(Number(
+            (client as unknown as { worldEnteredAt?: number }).worldEnteredAt ??
+            (client as unknown as { playSessionStartedAt?: number }).playSessionStartedAt ??
+            0
+        ) || 0));
+    }
+
+    private static getHostileDeathFinalizedAt(entity: any): number {
+        return Math.max(0, Math.round(Number(entity?.deathFinalizedAt ?? entity?.killedAt ?? 0) || 0));
+    }
+
+    private static didViewerEnterAfterHostileDeath(viewer: Client, canonicalEntity: any): boolean {
+        const enteredAt = CombatHandler.getClientWorldEnteredAt(viewer);
+        const deathFinalizedAt = CombatHandler.getHostileDeathFinalizedAt(canonicalEntity);
+        return enteredAt > 0 && deathFinalizedAt > 0 && enteredAt > deathFinalizedAt;
+    }
+
     private static sendPostDeathSourceCorrection(
         client: Client,
         levelScope: string,
         canonicalEntity: any,
         rawLocalId: number,
         kind: string
-    ): void {
+    ): boolean {
         const canonicalId = Math.max(0, Math.round(Number(canonicalEntity?.id ?? 0)));
         const localId = Math.max(0, Math.round(Number(rawLocalId) || 0));
         if (canonicalId <= 0 || localId <= 0) {
-            return;
+            return false;
+        }
+
+        const correctionKey = `${levelScope}:${client.token}:${canonicalId}:${localId}:${kind}`;
+        const nowMs = Date.now();
+        const previousAt = Math.max(0, Math.round(Number(CombatHandler.recentPostDeathSourceCorrections.get(correctionKey) ?? 0)));
+        if (previousAt > 0 && nowMs - previousAt < CombatHandler.POST_DEATH_SOURCE_CORRECTION_THROTTLE_MS) {
+            return false;
+        }
+        CombatHandler.recentPostDeathSourceCorrections.set(correctionKey, nowMs);
+        if (CombatHandler.recentPostDeathSourceCorrections.size > 2_000) {
+            for (const [key, at] of CombatHandler.recentPostDeathSourceCorrections) {
+                if (nowMs - at >= CombatHandler.POST_DEATH_SOURCE_CORRECTION_THROTTLE_MS) {
+                    CombatHandler.recentPostDeathSourceCorrections.delete(key);
+                }
+            }
         }
 
         CombatHandler.sendHostileDeathCorrectionToViewer(
@@ -684,15 +724,12 @@ export class CombatHandler {
             levelScope,
             canonicalEntity,
             localId,
-            'dead_hostile_still_firing'
+            'dead_hostile_still_firing',
+            { destroyOnly: true }
         );
-        CombatHandler.logMultiplayerSync('post-death-source-correction', {
-            sourceToken: client.token,
-            canonicalId,
-            localId,
-            kind,
-            reason: 'dead_hostile_still_firing'
-        });
+        const { LevelHandler } = require('./LevelHandler') as typeof import('./LevelHandler');
+        LevelHandler.maybeSyncDeepgardDragonMiniBossAlreadyDefeated(client);
+        return true;
     }
 
     private static logHpMutation(
@@ -743,18 +780,10 @@ export class CombatHandler {
         rawId: number,
         canonicalId: number
     ): void {
-        const raw = Math.max(0, Math.round(Number(rawId) || 0));
-        const canonical = Math.max(0, Math.round(Number(canonicalId) || 0));
-        if (raw <= 0 || canonical <= 0) {
-            return;
-        }
-        CombatHandler.logMultiplayerSync('alias-in', {
-            packet: CombatHandler.packetLabel(packetId),
-            source: client.character?.name ?? '',
-            token: client.token,
-            rawId: raw,
-            canonicalId: canonical
-        });
+        void packetId;
+        void client;
+        void rawId;
+        void canonicalId;
     }
 
     private static buildHpDeltaPayload(entityId: number, delta: number): Buffer {
@@ -3701,7 +3730,7 @@ export class CombatHandler {
     }
 
     private static isServerAuthoritySyncNpc(levelScope: string, entity: any): boolean {
-        return CombatHandler.SERVER_AUTHORITY_SYNC_LEVELS.has(getScopeLevelName(levelScope)) &&
+        return EntityHandler.usesServerAuthorityHostiles(getScopeLevelName(levelScope)) &&
             EntityHandler.isServerAuthorityHostileEntity(levelScope, entity);
     }
 
@@ -3710,7 +3739,7 @@ export class CombatHandler {
             viewer.playerSpawned &&
             viewer !== anchor &&
             areClientsInSameParty(anchor, viewer) &&
-            CombatHandler.SERVER_AUTHORITY_SYNC_LEVELS.has(getScopeLevelName(levelScope)) &&
+            EntityHandler.usesServerAuthorityHostiles(getScopeLevelName(levelScope)) &&
             LevelConfig.normalizeLevelName(viewer.currentLevel) === getScopeLevelName(levelScope) &&
             getClientLevelScope(viewer) !== levelScope
         ) {
@@ -4072,7 +4101,8 @@ export class CombatHandler {
         levelScope: string,
         canonicalEntity: any,
         localEntityId: number,
-        reason: string
+        reason: string,
+        options: { immediateDestroy?: boolean; destroyOnly?: boolean } = {}
     ): boolean {
         const canonicalId = Math.max(0, Math.round(Number(canonicalEntity?.id ?? 0)));
         const localId = Math.max(0, Math.round(Number(localEntityId) || 0));
@@ -4092,6 +4122,42 @@ export class CombatHandler {
         const previousHp = Number.isFinite(previousHpRaw)
             ? Math.max(0, Math.round(previousHpRaw))
             : maxHp;
+        const destroyOnly = Boolean(options.destroyOnly) ||
+            CombatHandler.didViewerEnterAfterHostileDeath(viewer, canonicalEntity);
+        if (destroyOnly) {
+            EntityHandler.logAliasOutbound(CombatHandler.packetLabel(0x0D), viewer, canonicalId, localId);
+            viewer.send(0x0D, CombatHandler.buildDestroyEntityPayload(localId, true));
+            viewer.entities.delete(localId);
+            viewer.entities.delete(canonicalId);
+            viewer.knownEntityIds.delete(localId);
+            viewer.knownEntityIds.delete(canonicalId);
+            CombatHandler.logMultiplayerSync('death-correction-out', {
+                viewer: viewer.character?.name ?? '',
+                token: viewer.token,
+                canonicalId,
+                localId,
+                reason,
+                deathVersion: Math.max(0, Math.round(Number(canonicalEntity?.deathVersion ?? 0))),
+                packets: '0x0D',
+                action: 'destroy_only'
+            });
+            logJcMini1Authority('death_correction_out', {
+                entityId: canonicalId,
+                localEntityId: localId,
+                name: canonicalEntity?.name ?? '',
+                viewer: viewer.character?.name ?? '',
+                viewerToken: viewer.token,
+                scope: levelScope,
+                reason,
+                previousHp,
+                maxHp,
+                deathVersion: Math.max(0, Math.round(Number(canonicalEntity?.deathVersion ?? 0))),
+                packets: '0x0D',
+                action: 'destroy_only'
+            });
+            return true;
+        }
+
         // The viewer's client simulates remote hits with its own damage rolls,
         // so its displayed HP can sit above the server-side cache estimate. A
         // cache-based delta can then leave a sliver of HP on the death frame;
@@ -4284,7 +4350,19 @@ export class CombatHandler {
         }
 
         if (CombatHandler.isCanonicalHostileTerminal(levelScope, entity)) {
-            CombatHandler.relayServerAuthorityNpcDeath(viewer, levelScope, entity);
+            const canonicalId = Math.max(0, Math.round(Number(entity?.id ?? 0)));
+            const resolved = canonicalId > 0
+                ? EntityHandler.resolveHostileLocalIdForViewer(viewer, levelScope, canonicalId, reason)
+                : { ok: false, localId: 0 };
+            const rawLocalId = Math.max(0, Math.round(Number(rawEntityId) || 0));
+            const localId = rawLocalId > 0
+                ? rawLocalId
+                : resolved.ok
+                    ? Math.max(0, Math.round(Number(resolved.localId) || 0))
+                    : 0;
+            if (localId > 0) {
+                CombatHandler.sendPostDeathSourceCorrection(viewer, levelScope, entity, localId, reason);
+            }
             return;
         }
 
@@ -5778,10 +5856,11 @@ export class CombatHandler {
         }
 
         const levelScope = getClientLevelScope(client);
-        const aliasedSourceId = EntityHandler.resolveEntityAlias(client, info.sourceId);
+        const rawSourceId = info.sourceId;
+        const aliasedSourceId = EntityHandler.resolveEntityAlias(client, rawSourceId);
         const canonicalSourceId = CombatHandler.resolveClientHostileEntityAlias(client, levelScope, aliasedSourceId);
-        CombatHandler.logAliasInbound(0x09, client, info.sourceId, canonicalSourceId);
-        if (canonicalSourceId !== info.sourceId) {
+        CombatHandler.logAliasInbound(0x09, client, rawSourceId, canonicalSourceId);
+        if (canonicalSourceId !== rawSourceId) {
             info.sourceId = canonicalSourceId;
             data = CombatHandler.buildPowerCastPayload(info);
         }
@@ -5792,6 +5871,19 @@ export class CombatHandler {
 
         const sourceSession = CombatHandler.resolveCombatSourceSession(levelScope, info.sourceId, client);
         const sourceEntity = CombatHandler.resolvePowerCastSourceEntity(levelScope, info.sourceId, client);
+        const isHostileNpcSource = Boolean(
+            sourceEntity &&
+            !sourceEntity.isPlayer &&
+            Number(sourceEntity.team ?? 0) === EntityTeam.ENEMY
+        );
+        if (isHostileNpcSource && CombatHandler.isTerminalHostileEntity(sourceEntity)) {
+            CombatHandler.logPostDeathDrop('power-cast-source', client, levelScope, info.sourceId, sourceEntity, {
+                rawSourceId,
+                powerId: info.powerId
+            });
+            CombatHandler.sendPostDeathSourceCorrection(client, levelScope, sourceEntity, rawSourceId, 'power-cast-source');
+            return;
+        }
         if (CombatHandler.shouldSuppressHostileBossPower(levelScope, sourceEntity)) {
             return;
         }
@@ -6003,6 +6095,39 @@ export class CombatHandler {
                 EquipmentHandler.broadcastGearChange(targetSession, true);
             }
         } else {
+            if (
+                EntityHandler.usesServerAuthorityHostiles(currentLevel) &&
+                damage > 0 &&
+                targetId > 0 &&
+                !CombatHandler.isServerAuthoritySyncNpc(levelScope, targetEntity) &&
+                !CombatHandler.shouldMirrorClientSpawnEntityToParty(currentLevel, targetEntity) &&
+                (
+                    !targetEntity ||
+                    (
+                        !Boolean(targetEntity?.isPlayer) &&
+                        Number(targetEntity?.team ?? rawTargetEntity?.team ?? 0) === EntityTeam.ENEMY
+                    ) ||
+                    (
+                        rawTargetEntity &&
+                        !Boolean(rawTargetEntity?.isPlayer) &&
+                        Number(rawTargetEntity?.team ?? 0) === EntityTeam.ENEMY
+                    )
+                )
+            ) {
+                logJcMini1Authority('hostile_hp_rejected_unknown_canonical', {
+                    targetId,
+                    rawTargetId: parsedInfo.targetId,
+                    source: client.character?.name ?? '',
+                    sourceToken: client.token,
+                    scope: levelScope,
+                    packetId: '0x0A',
+                    reason: 'powerhit_unknown_canonical'
+                });
+                console.log(
+                    `[MultiplayerSync][hostile_hp_rejected_unknown_canonical] targetId=${targetId} source=${String(client.character?.name ?? '')}`
+                );
+                return;
+            }
             const deferDungeonCompletionUntilDestroy = Boolean(
                 targetEntity &&
                 !targetEntity.isPlayer &&
@@ -6312,6 +6437,10 @@ export class CombatHandler {
                     return;
                 }
                 EntityHandler.normalizeServerAuthorityHostileState(levelScope, destroyedEntity);
+                if (CombatHandler.isCanonicalHostileTerminal(levelScope, destroyedEntity)) {
+                    CombatHandler.relayServerAuthorityNpcDeath(client, levelScope, destroyedEntity);
+                    return;
+                }
                 logJcMini1Authority('client_destroy_received', {
                     entityId,
                     rawEntityId,
@@ -6754,6 +6883,18 @@ export class CombatHandler {
                 ignoredForAuthority: true,
                 resolvedCanonical: false
             });
+            logJcMini1Authority('hostile_hp_rejected_unknown_canonical', {
+                targetId: entityId,
+                rawEntityId,
+                source: client.character?.name ?? '',
+                sourceToken: client.token,
+                scope: levelScope,
+                packetId: '0x78',
+                reason: 'hp_report_unknown_canonical'
+            });
+            console.log(
+                `[MultiplayerSync][hostile_hp_rejected_unknown_canonical] targetId=${entityId} source=${String(client.character?.name ?? '')}`
+            );
             return true;
         }
 
